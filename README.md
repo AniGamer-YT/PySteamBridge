@@ -23,8 +23,8 @@ print(api.Friends.GetPlayerName(), api.Utils.GetIPCountry())
 ```
 
 Eight interfaces are wired: `UserStats`, `Users`, `Friends`, `Apps`,
-`Utils`, `Music`, `Screenshots` and `RemoteStorage`. Ninety-one
-methods over ninety flat-API functions, all listed further down.
+`Utils`, `Music`, `Screenshots` and `RemoteStorage`. 119 methods over
+118 flat-API functions, all listed further down.
 
 ## Why this exists
 
@@ -224,6 +224,19 @@ A Python `float` picks the SDK's float setter and an `int` picks the
 int one, so the type you pass has to match how the stat was declared
 or Steam rejects the write.
 
+For an achievement the player is working towards, the overlay can show
+how far along they are. Steam only draws the toast at the notification
+steps declared for that achievement on the partner site, and never
+once it is unlocked, so calling it on every increment is the intended
+use:
+
+```python
+steam.UserStats.IndicateAchievementProgress(b"ALL_LEVELS", 7, 10)
+```
+
+It is a display and nothing else. The unlock is still `SetAchievement`
+plus `StoreStats`.
+
 ## 7. Put a save in the Cloud
 
 Cloud filenames are Steam's own flat namespace, not disk paths. Cloud
@@ -238,6 +251,42 @@ if rs.IsCloudEnabledForApp() and rs.IsCloudEnabledForAccount():
 
 Writes are synchronous into Steam's quota-managed store and upload in
 the background, so there is no callback to wait on.
+
+Before overwriting either copy, you can see which is newer.
+`GetFileTimestamp` is the cloud copy's Unix time, so compare it with
+your local save's mtime:
+
+```python
+if rs.GetFileTimestamp("save.json") > os.path.getmtime(local_save):
+    ...        # the cloud copy is ahead; ask, or take it
+```
+
+Steam's own conflict dialog is separate and fires before your game
+starts. This is for the finer-grained check a game does itself.
+
+The rest of the cloud is here too:
+
+```python
+rs.GetQuota()                   # (total bytes, available bytes)
+rs.GetFileCount()
+rs.GetFileNameAndSize(0)        # ("save.json", 1234)
+rs.FileDelete("old_save.json")
+```
+
+`FileWriteAsync` and `FileReadAsync` hand the work to Steam without
+blocking, and return the request's ticket rather than a result:
+
+```python
+ticket = rs.FileWriteAsync("screenshot.png", blob)   # 0 means refused
+```
+
+A non-zero ticket means the request was accepted, not that it
+succeeded, because completion arrives as a call result this wrapper
+does not pump. `FileReadAsync` can only start a read for the same
+reason: the SDK hands the bytes over from inside that completion, so
+`FileRead` stays the one that returns data. Use the async pair for a
+large file whose stall would be felt, and the synchronous pair for
+anything you need the outcome of.
 
 ## 8. Let Steam relaunch you, then check they own it
 
@@ -348,6 +397,24 @@ steam.Friends.SetGameInfo("status", "Frozen Frontier, 3 lives left")
 steam.Friends.ClearGameInfo()
 ```
 
+Reading it back goes the other way. Presence for someone in this same
+app is already on the client; for a friend in a different game, ask
+first and read on a later frame, since the answer arrives through a
+callback this wrapper does not pump:
+
+```python
+steam.Friends.RequestFriendRichPresence(friend_id)
+...
+steam.Friends.GetFriendRichPresence(friend_id, "status")   # "" if unset
+
+for i in range(steam.Friends.GetFriendRichPresenceKeyCount(friend_id)):
+    key = steam.Friends.GetFriendRichPresenceKeyByIndex(friend_id, i)
+    print(key, steam.Friends.GetFriendRichPresence(friend_id, key))
+```
+
+The keys are the publishing app's own, so reading another game's
+presence means knowing that game's keys, or walking them by index.
+
 And the friends list itself:
 
 ```python
@@ -360,6 +427,69 @@ for i in range(steam.Friends.GetFriendCount(FriendFlags.IMMEDIATE)):
 
 The order is not stable between calls, so read the count and the
 indices in the same frame.
+
+### Pictures: avatars and achievement icons
+
+Steam hands out images as handles, which `Utils.GetImageRGBA` turns
+into pixels. The result is straight RGBA, four bytes per pixel, row by
+row from the top, which is what every toolkit's "load from raw bytes"
+wants:
+
+```python
+handle = steam.Friends.GetSmallFriendAvatar(steam.Users.GetSteamID())
+w, h, rgba = steam.Utils.GetImageRGBA(handle)       # (0, 0, b"") if none
+
+surface = pygame.image.frombuffer(rgba, (w, h), "RGBA")   # pygame
+image   = PIL.Image.frombytes("RGBA", (w, h), rgba)       # Pillow
+```
+
+Three sizes are available: `GetSmallFriendAvatar` (32px),
+`GetMediumFriendAvatar` (64px) and `GetLargeFriendAvatar` (184px). The
+first two are always cached locally and answer at once. The large one
+returns `-1` while Steam downloads it, so ask again on a later frame.
+`0` from any of them means Steam holds no avatar for that player.
+
+Achievement icons work the same way, and follow the achievement's
+state: the earned art once unlocked, the grey art before that.
+
+```python
+icon = steam.UserStats.GetAchievementIcon(b"FIRST_WIN")
+w, h, rgba = steam.Utils.GetImageRGBA(icon)
+```
+
+Nothing here caches, and the copy is the size of the picture, so read
+a handle once and keep the result rather than asking per frame.
+
+### Other players, and everyone at once
+
+Reading another player's achievements means pulling their stats into
+the client's cache first. The fetch completes through a call result
+this wrapper does not pump, so poll the getters rather than waiting on
+a callback: they answer `None` until the data is there.
+
+```python
+steam.UserStats.RequestUserStats(friend_id)
+...
+steam.UserStats.GetUserAchievement(friend_id, b"FIRST_WIN")  # True/False/None
+steam.UserStats.GetUserStatInt(friend_id, b"ENEMIES_KILLED") # int or None
+```
+
+A player whose profile keeps its game details private stays `None`
+however long you wait.
+
+Global stats are the totals across everyone who plays your app, and
+work the same way. `0` asks for the totals alone; up to 60 days of
+daily history can come with them.
+
+```python
+steam.UserStats.RequestGlobalStats(0)
+...
+steam.UserStats.GetGlobalStatInt(b"ENEMIES_KILLED")   # int or None
+```
+
+`GetNumberOfCurrentPlayers()` is the one piece of this that cannot be
+polled: the count only ever arrives as a call result, so the call
+returns its ticket and nothing more until the dispatch loop exists.
 
 ### Ownership, DLC and install paths
 
@@ -387,7 +517,14 @@ steam.Utils.IsOverlayEnabled()
 steam.Utils.OverlayNeedsPresent()    # the overlay drew: flip this frame
 steam.Utils.GetCurrentBatteryPower() # percent left, or 255 on mains
 steam.Utils.IsSteamInBigPictureMode()
+steam.Utils.IsSteamRunningOnSteamDeck()
 ```
+
+`IsSteamRunningOnSteamDeck()` reports the session rather than the
+hardware: a Deck booted to its desktop reads `False`, and a PC running
+Deck's own UI reads `True`. That is the right test for defaulting to
+gamepad controls and larger text, which is what Deck verification
+looks at.
 
 `GetServerRealTime()` is the one to trust for anything a player could
 cheat by moving their system clock: daily rewards, timed events, run
@@ -401,6 +538,29 @@ from pysteambridge import ENotificationPosition
 steam.Utils.SetOverlayNotificationPosition(ENotificationPosition.TOP_LEFT)
 steam.Utils.SetOverlayNotificationInset(16, 16)
 ```
+
+### Typing without a keyboard
+
+Two on-screen keyboards, for two situations. Big Picture's takes the
+screen; the Deck's floating one overlays your game, so you pass it the
+rectangle of the field being typed into and Steam places itself clear
+of it:
+
+```python
+from pysteambridge import EFloatingGamepadTextInputMode
+
+steam.Utils.ShowFloatingGamepadTextInput(
+    EFloatingGamepadTextInputMode.SINGLE_LINE, field.x, field.y,
+    field.width, field.height)
+...
+steam.Utils.DismissFloatingGamepadTextInput()
+```
+
+The floating one is the usable half of this pair today: what the
+player types arrives as ordinary key input, so your existing text
+field handles it. Big Picture's `ShowGamepadTextInput` returns its
+text through a callback this wrapper does not pump, which makes it
+useful only once the dispatch loop exists.
 
 ### Steam's music player
 
@@ -432,20 +592,20 @@ nothing.
 
 ## What is actually wired up
 
-Ninety-one methods over ninety flat-API functions, across eight
-interfaces. Names and argument order follow SteamworksPy, so a call
-site written against that package works here unchanged.
+119 methods over 118 flat-API functions, across eight interfaces.
+Names and argument order follow SteamworksPy, so a call site written
+against that package works here unchanged.
 
 | Interface | Methods |
 |---|---|
-| `UserStats` | `RequestCurrentStats`, `SetAchievement`, `ClearAchievement`, `StoreStats`, `GetNumAchievements`, `GetAchievement`, `GetAchievementName`, `GetAchievementDisplayAttribute`, `GetStatInt`, `GetStatFloat`, `SetStat`, `ResetAllStats` |
+| `UserStats` | `RequestCurrentStats`, `SetAchievement`, `ClearAchievement`, `StoreStats`, `GetNumAchievements`, `GetAchievement`, `GetAchievementName`, `GetAchievementDisplayAttribute`, `GetAchievementIcon`, `IndicateAchievementProgress`, `GetStatInt`, `GetStatFloat`, `SetStat`, `ResetAllStats`, `RequestUserStats`, `GetUserAchievement`, `GetUserStatInt`, `GetUserStatFloat`, `RequestGlobalStats`, `GetGlobalStatInt`, `GetGlobalStatFloat`, `GetNumberOfCurrentPlayers` |
 | `Users` | `GetSteamID`, `LoggedOn`, `GetPlayerSteamLevel`, `GetGameBadgeLevel`, `GetAuthSessionTicket` |
-| `Friends` | `GetPlayerName`, `GetPlayerState`, `GetFriendCount`, `GetFriendByIndex`, `GetFriendPersonaName`, `GetFriendPersonaState`, `SetGameInfo`, `ClearGameInfo`, `InviteFriend`, `SetPlayedWith`, `ActivateGameOverlay`, `ActivateGameOverlayToUser`, `ActivateGameOverlayToWebPage`, `ActivateGameOverlayToStore`, `ActivateGameOverlayInviteDialog` |
+| `Friends` | `GetPlayerName`, `GetPlayerState`, `GetFriendCount`, `GetFriendByIndex`, `GetFriendPersonaName`, `GetFriendPersonaState`, `SetGameInfo`, `ClearGameInfo`, `RequestFriendRichPresence`, `GetFriendRichPresence`, `GetFriendRichPresenceKeyCount`, `GetFriendRichPresenceKeyByIndex`, `GetSmallFriendAvatar`, `GetMediumFriendAvatar`, `GetLargeFriendAvatar`, `InviteFriend`, `SetPlayedWith`, `ActivateGameOverlay`, `ActivateGameOverlayToUser`, `ActivateGameOverlayToWebPage`, `ActivateGameOverlayToStore`, `ActivateGameOverlayInviteDialog` |
 | `Apps` | `IsSubscribed`, `BIsSubscribed`, `IsSubscribedApp`, `BIsSubscribedApp`, `IsSubscribedFromFreeWeekend`, `IsLowViolence`, `IsCybercafe`, `IsVACBanned`, `GetCurrentGameLanguage`, `GetAvailableGameLanguages`, `GetDLCCount`, `IsDLCInstalled`, `InstallDLC`, `UninstallDLC`, `GetAppInstallDir`, `IsAppInstalled`, `GetAppOwner`, `GetAppBuildId`, `GetEarliestPurchaseUnixTime`, `GetLaunchQueryParam`, `MarkContentCorrupt`, `GetFileDetails` |
-| `Utils` | `GetAppID`, `GetIPCountry`, `GetSteamUILanguage`, `GetServerRealTime`, `GetSecondsSinceAppActive`, `GetSecondsSinceComputerActive`, `GetCurrentBatteryPower`, `GetIPCCallCount`, `IsOverlayEnabled`, `OverlayNeedsPresent`, `IsSteamInBigPictureMode`, `SetOverlayNotificationPosition`, `SetOverlayNotificationInset`, `ShowGamepadTextInput`, `IsVRHeadsetStreamingEnabled`, `SetVRHeadsetStreamingEnabled`, `StartVRDashboard` |
+| `Utils` | `GetAppID`, `GetIPCountry`, `GetSteamUILanguage`, `GetServerRealTime`, `GetSecondsSinceAppActive`, `GetSecondsSinceComputerActive`, `GetCurrentBatteryPower`, `GetIPCCallCount`, `IsOverlayEnabled`, `OverlayNeedsPresent`, `IsSteamInBigPictureMode`, `IsSteamRunningOnSteamDeck`, `GetImageSize`, `GetImageRGBA`, `SetOverlayNotificationPosition`, `SetOverlayNotificationInset`, `ShowGamepadTextInput`, `ShowFloatingGamepadTextInput`, `DismissFloatingGamepadTextInput`, `IsVRHeadsetStreamingEnabled`, `SetVRHeadsetStreamingEnabled`, `StartVRDashboard` |
 | `Music` | `MusicIsEnabled`, `MusicIsPlaying`, `MusicGetVolume`, `MusicSetVolume`, `MusicPlay`, `MusicPause`, `MusicPlayNext`, `MusicPlayPrev` |
 | `Screenshots` | `TriggerScreenshot`, `AddScreenshotToLibrary`, `SetLocation`, `HookScreenshots`, `IsScreenshotsHooked` |
-| `RemoteStorage` | `FileWrite`, `FileRead`, `FileExists`, `FileDelete`, `GetFileSize`, `IsCloudEnabledForApp`, `IsCloudEnabledForAccount` |
+| `RemoteStorage` | `FileWrite`, `FileRead`, `FileWriteAsync`, `FileReadAsync`, `FileExists`, `FileDelete`, `GetFileSize`, `GetFileTimestamp`, `GetFileCount`, `GetFileNameAndSize`, `GetQuota`, `IsCloudEnabledForApp`, `IsCloudEnabledForAccount` |
 
 On the handle itself: `initialize()`, `run_callbacks()`, `shutdown()`,
 `loaded()`, `relaunch(app_id)`, `unload()` and `app_id`. Plus
@@ -464,8 +624,9 @@ Every other string getter returns `str`, the way SteamworksPy does.
 ### Enums and exceptions
 
 `FriendFlags`, `ENotificationPosition`, `EGamepadTextInputMode`,
-`EGamepadTextInputLineMode` and `EPersonaState` are importable from
-either package name, and from `steamworks.enums` as well. They are
+`EGamepadTextInputLineMode`, `EFloatingGamepadTextInputMode` and
+`EPersonaState` are importable from either package name, and from
+`steamworks.enums` as well. They are
 `IntEnum`, not `Enum`, so a member works both as an enum and as the
 bare int the SDK wants: passing an int keeps working.
 
@@ -485,9 +646,29 @@ answer through Steam's callback and call-result dispatch rather than
 as a return value, which needs the manual-dispatch pump
 (`SteamAPI_ManualDispatch_*`) rather than a plain function call.
 
-The same goes for a handful of calls that are here: `InstallDLC`,
-`GetFileDetails`, `ShowGamepadTextInput` and `HookScreenshots` fire
-their request, but their completion is not reported back.
+The same goes for a handful of calls that are here. They fire their
+request and return its ticket, where non-zero means the question went
+out, but their completion is not reported back:
+
+| Call | Where that leaves you |
+|---|---|
+| `Apps.InstallDLC` | poll `IsDLCInstalled` |
+| `Apps.GetFileDetails` | no result |
+| `Utils.ShowGamepadTextInput` | the typed text never arrives |
+| `Screenshots.HookScreenshots` | the request to write a shot never arrives |
+| `UserStats.RequestUserStats` | poll `GetUserAchievement` / `GetUserStat*` for `None` |
+| `UserStats.RequestGlobalStats` | poll `GetGlobalStat*` for `None` |
+| `UserStats.GetNumberOfCurrentPlayers` | no result |
+| `RemoteStorage.FileWriteAsync` | the write is accepted, success unknown |
+| `RemoteStorage.FileReadAsync` | the bytes never arrive; use `FileRead` |
+| `Friends.GetLargeFriendAvatar` | returns `-1` while loading; ask again later |
+| `Friends.RequestFriendRichPresence` | read the keys back on a later frame |
+
+Most of those are pollable, which is why they are here: a caller can
+ask again next frame and get a real answer. The four that are not
+(`GetFileDetails`, `ShowGamepadTextInput`, `HookScreenshots`,
+`GetNumberOfCurrentPlayers`) are the ones genuinely waiting on the
+dispatch loop.
 
 Wiring that dispatch loop is the one piece of work standing between
 this wrapper and those interfaces. It is the most useful pull request

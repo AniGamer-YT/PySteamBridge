@@ -26,6 +26,7 @@ in steamworks.py: the package shadows the module.
 """
 from .steamworks import (
     STEAMWORKS,
+    EFloatingGamepadTextInputMode,
     EGamepadTextInputLineMode,
     EGamepadTextInputMode,
     ENotificationPosition,
@@ -42,6 +43,7 @@ from .steamworks import (
 
 __all__ = [
     "STEAMWORKS",
+    "EFloatingGamepadTextInputMode",
     "EGamepadTextInputLineMode",
     "EGamepadTextInputMode",
     "ENotificationPosition",

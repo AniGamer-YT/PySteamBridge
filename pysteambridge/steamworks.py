@@ -18,7 +18,8 @@ and argument order one for one:
     api.Users         ISteamUser         who is signed in
     api.Friends       ISteamFriends      names, friends, the overlay
     api.Apps          ISteamApps         ownership, DLC, install paths
-    api.Utils         ISteamUtils        overlay state, locale, clock
+    api.Utils         ISteamUtils        overlay state, locale, clock,
+                                         Steam Deck, image handles
     api.Music         ISteamMusic        the Steam music player
     api.Screenshots   ISteamScreenshots  the screenshot key
     api.RemoteStorage ISteamRemoteStorage  Steam Cloud file I/O
@@ -38,10 +39,19 @@ What is deliberately absent: Matchmaking, Workshop, Input and MicroTxn.
 Every useful call on those delivers its answer through Steam's
 callback and call-result dispatch, which needs the manual-dispatch
 pump (`SteamAPI_ManualDispatch_*`) rather than a plain function call.
-The same goes for leaderboards on UserStats, and for the results of
-`Apps.GetFileDetails` and `Apps.InstallDLC`. Those calls fire here but
-their completion is not reported. Wiring the dispatch loop is the one
-piece of work this module would need to carry those interfaces.
+The same goes for leaderboards on UserStats. Wiring the dispatch loop
+is the one piece of work this module would need to carry those
+interfaces.
+
+A handful of calls that are here send their request and cannot report
+its completion, for the same reason: `Apps.InstallDLC`,
+`Apps.GetFileDetails`, `Utils.ShowGamepadTextInput`,
+`Screenshots.HookScreenshots`, `RemoteStorage.FileWriteAsync` and
+`FileReadAsync`, and the four on UserStats that ask Steam for data
+rather than reading it: `GetNumberOfCurrentPlayers`,
+`RequestUserStats` and `RequestGlobalStats`, whose arrival a caller
+finds by polling the matching getter. Each returns the request's
+ticket, where non-zero means the question went out.
 
 There is nothing to build and nothing to pip-install: drop this
 package beside your entry point, put the redistributable binary for
@@ -184,6 +194,16 @@ class EGamepadTextInputLineMode(enum.IntEnum):
     """Whether the Big Picture keyboard accepts newlines."""
     SINGLE_LINE    = 0
     MULTIPLE_LINES = 1
+
+
+class EFloatingGamepadTextInputMode(enum.IntEnum):
+    """Which floating keyboard the Deck puts up. The mode picks the
+    layout, so NUMERIC gets a number pad rather than a full board.
+    Not in SteamworksPy, which has no floating-keyboard call."""
+    SINGLE_LINE    = 0
+    MULTIPLE_LINES = 1
+    EMAIL          = 2
+    NUMERIC        = 3
 
 
 class EPersonaState(enum.IntEnum):
@@ -354,6 +374,13 @@ _U64 = ctypes.c_uint64
 _U8 = ctypes.c_uint8
 _FLT = ctypes.c_float
 _INT = ctypes.c_int
+_I64 = ctypes.c_int64
+_DBL = ctypes.c_double
+# SteamAPICall_t: the ticket a call result is reported under. Returned
+# here so a caller can see that a request went out, and compared
+# against this constant to see that it did not. Matching the ticket to
+# its completion needs the dispatch pump this module does not run.
+_INVALID_API_CALL = 0
 
 
 # --- SteamUserStats interface ----------------------------------------------
@@ -385,6 +412,21 @@ class _UserStats(_Interface):
         ("SetStatFloat",                 [_CHARP, _FLT], _BOOL),
         ("SetStatInt32",                 [_CHARP, _I32], _BOOL),
         ("ResetAllStats",                [_BOOL], _BOOL),
+        ("IndicateAchievementProgress",  [_CHARP, _U32, _U32], _BOOL),
+        ("GetAchievementIcon",           [_CHARP], _INT),
+        ("GetNumberOfCurrentPlayers",    [], _U64),
+        ("RequestUserStats",             [_U64], _U64),
+        ("GetUserAchievement",           [_U64, _CHARP,
+                                          ctypes.POINTER(_BOOL)], _BOOL),
+        ("GetUserStatInt32",             [_U64, _CHARP,
+                                          ctypes.POINTER(_I32)], _BOOL),
+        ("GetUserStatFloat",             [_U64, _CHARP,
+                                          ctypes.POINTER(_FLT)], _BOOL),
+        ("RequestGlobalStats",           [_INT], _U64),
+        ("GetGlobalStatInt64",           [_CHARP, ctypes.POINTER(_I64)],
+                                         _BOOL),
+        ("GetGlobalStatDouble",          [_CHARP, ctypes.POINTER(_DBL)],
+                                         _BOOL),
     )
 
     def RequestCurrentStats(self):
@@ -461,6 +503,107 @@ class _UserStats(_Interface):
         #the live account, so this belongs behind a developer switch.
         return self._bool("ResetAllStats", _BOOL(bool(achievements)))
 
+    def IndicateAchievementProgress(self, name, cur_progress, max_progress):
+        #Show the "7 of 10" overlay toast for an achievement still being
+        #worked towards. Steam only shows it at the notification steps
+        #declared for that achievement on the partner site, and never
+        #once the achievement is unlocked, so calling it on every
+        #increment is the intended use.
+        #
+        #This neither unlocks nor stores: the progress is a display, and
+        #the unlock is still SetAchievement plus StoreStats.
+        return self._bool("IndicateAchievementProgress", _cstr(name),
+                          _U32(int(cur_progress)), _U32(int(max_progress)))
+
+    def GetAchievementIcon(self, name):
+        #Steam's handle for the achievement's icon, in whichever state
+        #it currently is: the earned art once unlocked, the grey art
+        #before that. 0 means no icon, and Steam may be fetching one, in
+        #which case a later call returns it.
+        #
+        #Pass the handle to Utils.GetImageRGBA to get pixels.
+        return self._int("GetAchievementIcon", _cstr(name))
+
+    def GetNumberOfCurrentPlayers(self):
+        #Ask Steam how many people are playing this app right now.
+        #
+        #The count arrives as a call result, which this module does not
+        #pump, so what comes back here is only the request's ticket:
+        #non-zero means the question went out, 0 means it did not. The
+        #number itself needs the dispatch loop.
+        return self._int("GetNumberOfCurrentPlayers")
+
+    def RequestUserStats(self, steam_id):
+        #Fetch another player's stats and achievements into the client's
+        #cache, so GetUserAchievement and GetUserStat* can read them.
+        #
+        #Returns the request's ticket, not the data. Completion lands as
+        #a call result this module does not pump, so a caller polls the
+        #getters below until they stop answering None rather than
+        #waiting on a callback.
+        return self._int("RequestUserStats", _U64(int(steam_id)))
+
+    def GetUserAchievement(self, steam_id, name):
+        #Whether another player holds this achievement: True or False
+        #when the client has their stats cached, None when it does not.
+        #
+        #None is the usual answer until a RequestUserStats for that
+        #player has landed, and stays the answer for a player whose
+        #profile keeps its game details private.
+        _flag = _BOOL(False)
+        _ok = self._call("GetUserAchievement", _U64(int(steam_id)),
+                         _cstr(name), ctypes.byref(_flag), default=None)
+        if not _ok:
+            return None
+        return bool(_flag.value)
+
+    def GetUserStatInt(self, steam_id, name):
+        #Another player's int stat, or None when the client has nothing
+        #cached for them. None rather than 0, so "no data" is not read
+        #as a real zero.
+        _val = _I32(0)
+        if not self._call("GetUserStatInt32", _U64(int(steam_id)),
+                          _cstr(name), ctypes.byref(_val), default=False):
+            return None
+        return int(_val.value)
+
+    def GetUserStatFloat(self, steam_id, name):
+        #Another player's float stat, None when nothing is cached.
+        _val = _FLT(0.0)
+        if not self._call("GetUserStatFloat", _U64(int(steam_id)),
+                          _cstr(name), ctypes.byref(_val), default=False):
+            return None
+        return float(_val.value)
+
+    def RequestGlobalStats(self, history_days=0):
+        #Ask for the aggregated totals across everyone who plays this
+        #app, and for `history_days` of daily breakdown with it (0 for
+        #the totals alone, 60 is the SDK's ceiling).
+        #
+        #Returns the request's ticket. The data lands in the client's
+        #cache through a call result this module does not pump, so the
+        #two getters below answer False until it has, and polling them
+        #is how a caller finds out.
+        return self._int("RequestGlobalStats", _INT(int(history_days)))
+
+    def GetGlobalStatInt(self, name):
+        #The global total for an int stat, or None before a
+        #RequestGlobalStats has landed.
+        _val = _I64(0)
+        if not self._call("GetGlobalStatInt64", _cstr(name),
+                          ctypes.byref(_val), default=False):
+            return None
+        return int(_val.value)
+
+    def GetGlobalStatFloat(self, name):
+        #The global total for a float stat, as a double, or None before
+        #a RequestGlobalStats has landed.
+        _val = _DBL(0.0)
+        if not self._call("GetGlobalStatDouble", _cstr(name),
+                          ctypes.byref(_val), default=False):
+            return None
+        return float(_val.value)
+
 
 # --- SteamUser interface ---------------------------------------------------
 class _Users(_Interface):
@@ -531,6 +674,13 @@ class _Friends(_Interface):
         ("ActivateGameOverlayToWebPage", [_CHARP, _INT], None),
         ("ActivateGameOverlayToStore", [_U32, _INT], None),
         ("ActivateGameOverlayInviteDialog", [_U64], None),
+        ("GetSmallFriendAvatar",    [_U64], _INT),
+        ("GetMediumFriendAvatar",   [_U64], _INT),
+        ("GetLargeFriendAvatar",    [_U64], _INT),
+        ("GetFriendRichPresence",   [_U64, _CHARP], _CHARP),
+        ("GetFriendRichPresenceKeyCount",   [_U64], _INT),
+        ("GetFriendRichPresenceKeyByIndex", [_U64, _INT], _CHARP),
+        ("RequestFriendRichPresence",       [_U64], None),
     )
 
     def GetPlayerName(self):
@@ -618,6 +768,53 @@ class _Friends(_Interface):
     def ActivateGameOverlayInviteDialog(self, steam_lobby_id):
         return self._void("ActivateGameOverlayInviteDialog",
                           _U64(int(steam_lobby_id)))
+
+    def GetSmallFriendAvatar(self, steam_id):
+        #Steam's handle for this player's 32x32 avatar, for
+        #Utils.GetImageRGBA. 0 means Steam holds no avatar for them.
+        #
+        #The small size is always cached locally, so it answers at once
+        #for anyone the client knows about.
+        return self._int("GetSmallFriendAvatar", _U64(int(steam_id)))
+
+    def GetMediumFriendAvatar(self, steam_id):
+        #The 64x64 avatar, same handle rules as the small one.
+        return self._int("GetMediumFriendAvatar", _U64(int(steam_id)))
+
+    def GetLargeFriendAvatar(self, steam_id):
+        #The 184x184 avatar: 0 when there is none, and -1 while Steam
+        #downloads it. On -1 the image arrives through a callback this
+        #module does not pump, so ask again on a later frame rather than
+        #waiting on one.
+        return self._int("GetLargeFriendAvatar", _U64(int(steam_id)))
+
+    def RequestFriendRichPresence(self, steam_id):
+        #Ask Steam for a player's rich presence when they are in a
+        #different game. Presence for someone in this same app is
+        #already there and needs no request.
+        #
+        #The refreshed values land through a callback this module does
+        #not pump, so read them back on a later frame.
+        return self._void("RequestFriendRichPresence", _U64(int(steam_id)))
+
+    def GetFriendRichPresence(self, steam_id, key):
+        #One rich-presence value a player has published, or "" when
+        #they have not published that key. Keys are the app's own, and
+        #reading another app's presence needs its keys, not this one's.
+        return self._str("GetFriendRichPresence", _U64(int(steam_id)),
+                         _cstr(key))
+
+    def GetFriendRichPresenceKeyCount(self, steam_id):
+        #How many rich-presence keys that player currently publishes.
+        return self._int("GetFriendRichPresenceKeyCount",
+                         _U64(int(steam_id)))
+
+    def GetFriendRichPresenceKeyByIndex(self, steam_id, index):
+        #The key at one index, for walking a player's presence without
+        #knowing the app's key names in advance. The order is not
+        #stable, so read the count and the indices in the same frame.
+        return self._str("GetFriendRichPresenceKeyByIndex",
+                         _U64(int(steam_id)), _INT(int(index)))
 
 
 # --- SteamApps interface ---------------------------------------------------
@@ -763,7 +960,8 @@ class _Apps(_Interface):
 # --- SteamUtils interface --------------------------------------------------
 class _Utils(_Interface):
     """ISteamUtils: the overlay's state, the client's locale and clock,
-    and the Big Picture keyboard."""
+    the two on-screen keyboards, whether this is a Steam Deck session,
+    and the pixels behind an image handle."""
 
     _PREFIX = "SteamAPI_ISteamUtils_"
     _BINDINGS = (
@@ -785,7 +983,20 @@ class _Utils(_Interface):
         ("ShowGamepadTextInput",          [_INT, _INT, _CHARP, _U32, _CHARP],
                                           _BOOL),
         ("StartVRDashboard",              [], None),
+        ("IsSteamRunningOnSteamDeck",     [], _BOOL),
+        ("GetImageSize",                  [_INT, ctypes.POINTER(_U32),
+                                           ctypes.POINTER(_U32)], _BOOL),
+        ("GetImageRGBA",                  [_INT, ctypes.POINTER(_U8), _INT],
+                                          _BOOL),
+        ("ShowFloatingGamepadTextInput",  [_INT, _INT, _INT, _INT, _INT],
+                                          _BOOL),
+        ("DismissFloatingGamepadTextInput", [], _BOOL),
     )
+
+    # Ceiling on an image this will allocate for. The largest thing
+    # Steam hands out here is a 184x184 avatar, so anything beyond this
+    # is a bad handle rather than a picture.
+    MAX_IMAGE_PIXELS = 1024 * 1024
 
     def OverlayNeedsPresent(self):
         #True when the overlay has drawn something the game has not
@@ -859,6 +1070,64 @@ class _Utils(_Interface):
         return self._bool("ShowGamepadTextInput", _INT(_num(input_mode)),
                           _INT(_num(line_input_mode)), _cstr(description),
                           _U32(int(max_characters)), _cstr(preset))
+
+    def ShowFloatingGamepadTextInput(self, keyboard_mode, x, y, width,
+                                     height):
+        #The Deck's floating keyboard, which overlays the game rather
+        #than taking the screen the way Big Picture's does. The
+        #rectangle is the text field being typed into, in window
+        #coordinates, so Steam can place the keyboard clear of it.
+        #
+        #True means Steam put it up. The typing goes to the game as
+        #ordinary key input, and the dismissal arrives as a callback
+        #this module does not pump, so a caller tracks its own field
+        #state rather than waiting to be told.
+        return self._bool("ShowFloatingGamepadTextInput",
+                          _INT(_num(keyboard_mode)), _INT(int(x)),
+                          _INT(int(y)), _INT(int(width)), _INT(int(height)))
+
+    def DismissFloatingGamepadTextInput(self):
+        #Take the floating keyboard back down, for a field the game
+        #closed itself.
+        return self._bool("DismissFloatingGamepadTextInput")
+
+    def IsSteamRunningOnSteamDeck(self):
+        #True in Steam's Deck session. It reports the session rather
+        #than the hardware, so a Deck booted to a desktop reads False,
+        #and a PC in Deck's own UI reads True. That is the right test
+        #for defaulting to gamepad controls and Deck-sized text.
+        return self._bool("IsSteamRunningOnSteamDeck")
+
+    def GetImageSize(self, image_handle):
+        #(width, height) of one of Steam's image handles, or (0, 0)
+        #when the handle is not one.
+        _w = _U32(0)
+        _h = _U32(0)
+        if not self._call("GetImageSize", _INT(int(image_handle)),
+                          ctypes.byref(_w), ctypes.byref(_h), default=False):
+            return (0, 0)
+        return (int(_w.value), int(_h.value))
+
+    def GetImageRGBA(self, image_handle):
+        #Turn an image handle from GetAchievementIcon or one of the
+        #avatar getters into (width, height, pixels), where pixels is
+        #straight RGBA, four bytes each, row by row from the top.
+        #
+        #Returns (0, 0, b"") when the handle is not an image, or Steam
+        #has not finished fetching it. Nothing here caches, and the
+        #copy is the size of the picture, so a caller reads a handle
+        #once and keeps the result rather than asking per frame.
+        if not image_handle:
+            return (0, 0, b"")
+        _w, _h = self.GetImageSize(image_handle)
+        if _w <= 0 or _h <= 0 or _w * _h > self.MAX_IMAGE_PIXELS:
+            return (0, 0, b"")
+        _size = _w * _h * 4
+        _buf = (_U8 * _size)()
+        if not self._call("GetImageRGBA", _INT(int(image_handle)), _buf,
+                          _INT(_size), default=False):
+            return (0, 0, b"")
+        return (_w, _h, bytes(_buf))
 
     def StartVRDashboard(self):
         return self._void("StartVRDashboard")
@@ -986,6 +1255,13 @@ class _RemoteStorage(_Interface):
         ("GetFileSize",               [_CHARP], _I32),
         ("IsCloudEnabledForAccount",  [], _BOOL),
         ("IsCloudEnabledForApp",      [], _BOOL),
+        ("FileWriteAsync",            [_CHARP, _VOID, _U32], _U64),
+        ("FileReadAsync",             [_CHARP, _U32, _U32], _U64),
+        ("GetFileTimestamp",          [_CHARP], _I64),
+        ("GetFileCount",              [], _I32),
+        ("GetFileNameAndSize",        [_INT, ctypes.POINTER(_I32)], _CHARP),
+        ("GetQuota",                  [ctypes.POINTER(_U64),
+                                       ctypes.POINTER(_U64)], _BOOL),
     )
 
     MAX_READ = 1 << 20      # refuse to allocate for an implausible file
@@ -1028,6 +1304,76 @@ class _RemoteStorage(_Interface):
         if _got <= 0:
             return b""
         return _buf.raw[:_got]
+
+    def FileWriteAsync(self, path, data):
+        #Hand the write to Steam without blocking on it. Returns the
+        #request's ticket, or 0 when the call was refused outright.
+        #
+        #Whether the write landed arrives as a call result this module
+        #does not pump, so a non-zero ticket says the write was
+        #accepted, not that it succeeded. Use FileWrite for anything a
+        #caller must know the outcome of; this is for a large file
+        #whose stall would be felt.
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        if not data:
+            return _INVALID_API_CALL
+        _buf = ctypes.create_string_buffer(data, len(data))
+        return self._int("FileWriteAsync", _cstr(path),
+                         ctypes.cast(_buf, _VOID), _U32(len(data)))
+
+    def FileReadAsync(self, path, offset=0, to_read=0):
+        #Start an asynchronous read, of `to_read` bytes from `offset`,
+        #or the whole file when to_read is 0. Returns the ticket.
+        #
+        #The bytes come back through a call result this module does not
+        #pump, and the SDK only hands them over from inside that
+        #completion, so there is no way to collect them here. Until the
+        #dispatch loop exists, FileRead is the one that returns data.
+        if to_read <= 0:
+            to_read = self.GetFileSize(path)
+        if to_read <= 0:
+            return _INVALID_API_CALL
+        return self._int("FileReadAsync", _cstr(path), _U32(int(offset)),
+                         _U32(int(to_read)))
+
+    def GetFileTimestamp(self, path):
+        #When Steam last wrote this cloud file, as a Unix time, or 0
+        #when there is no such file.
+        #
+        #This is the one piece a conflict check needs: compare it
+        #against the local save's mtime to see which copy is newer
+        #before overwriting either. Steam's own conflict dialog is
+        #separate and fires before the game starts.
+        return self._int("GetFileTimestamp", _cstr(path))
+
+    def GetFileCount(self):
+        #How many files this app currently holds in the cloud.
+        return self._int("GetFileCount")
+
+    def GetFileNameAndSize(self, index):
+        #(name, size) of the file at one index, for walking the cloud
+        #without knowing what is in it. ("", 0) for an index that is
+        #not there.
+        #
+        #The order is not stable between calls, so read the count and
+        #the indices in the same frame.
+        _size = _I32(0)
+        _name = self._call("GetFileNameAndSize", _INT(int(index)),
+                           ctypes.byref(_size), default=None)
+        if not _name:
+            return ("", 0)
+        return (_name.decode("utf-8", errors="replace"), int(_size.value))
+
+    def GetQuota(self):
+        #(total bytes, available bytes) this app may use in the cloud.
+        #(0, 0) when Steam would not say.
+        _total = _U64(0)
+        _avail = _U64(0)
+        if not self._call("GetQuota", ctypes.byref(_total),
+                          ctypes.byref(_avail), default=False):
+            return (0, 0)
+        return (int(_total.value), int(_avail.value))
 
 
 def restart_app_if_necessary(app_id):

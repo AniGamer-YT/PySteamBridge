@@ -26,6 +26,7 @@ import sys
 from pysteambridge import steamworks as _impl
 from pysteambridge import (
     STEAMWORKS,
+    EFloatingGamepadTextInputMode,
     EGamepadTextInputLineMode,
     EGamepadTextInputMode,
     ENotificationPosition,
@@ -49,6 +50,7 @@ exceptions = _impl
 
 __all__ = [
     "STEAMWORKS",
+    "EFloatingGamepadTextInputMode",
     "EGamepadTextInputLineMode",
     "EGamepadTextInputMode",
     "ENotificationPosition",
