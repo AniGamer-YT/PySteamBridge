@@ -38,6 +38,9 @@ from .steamworks import (
     SteamNotLoadedException,
     SteamNotRunningException,
     UnsupportedPlatformException,
+    library_names,
+    override_library,
+    python_bits,
     restart_app_if_necessary,
 )
 
@@ -55,5 +58,8 @@ __all__ = [
     "SteamNotLoadedException",
     "SteamNotRunningException",
     "UnsupportedPlatformException",
+    "library_names",
+    "override_library",
+    "python_bits",
     "restart_app_if_necessary",
 ]

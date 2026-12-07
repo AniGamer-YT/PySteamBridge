@@ -122,9 +122,49 @@ C:\yourgame\pysteambridge\steam_api64.dll | ...
 That exception is also an `OSError`, which is what this used to raise,
 so either `except` clause catches it.
 
-Keep the file name exactly as Valve ships it. Do not rename, and on
-Windows use the 64-bit `steam_api64.dll` unless your interpreter is
-32-bit.
+Keep the file name exactly as Valve ships it. Do not rename.
+
+### 32-bit or 64-bit is picked for you
+
+What decides the file is the width of the Python running your game,
+not of the OS: a 32-bit Python on 64-bit Windows can only load the
+32-bit binary.
+
+| Platform | 64-bit Python | 32-bit Python |
+|---|---|---|
+| Windows | `steam_api64.dll` | `steam_api.dll` |
+| Linux | `libsteam_api.so` (from `linux64/`) | `libsteam_api.so` (from `linux32/`) |
+| macOS | `libsteam_api.dylib` (universal) | n/a |
+
+A file that is found but will not load, such as a binary of the wrong
+width, does not stop the search. The next location is tried, and if
+nothing loads, the exception says which files were found and why each
+one failed.
+
+```python
+from pysteambridge import python_bits, library_names
+
+python_bits()      # 64
+library_names()    # ('steam_api64.dll',)
+```
+
+### Overriding the choice
+
+`override_library()` takes over, and has to be called before
+`STEAMWORKS()` or `restart_app_if_necessary()`:
+
+```python
+from pysteambridge import override_library
+
+override_library(r"C:\sdk\redistributable_bin\win64\steam_api64.dll")  # exactly this file
+override_library("steam_api.dll")     # this name, in the usual places
+override_library(bits=32)             # pick as if Python were 32-bit
+override_library()                    # back to automatic
+```
+
+A path with a folder in it is loaded as given and nothing else is
+tried. A bare file name replaces the platform's own name and is
+searched for in the locations above.
 
 Ship the binary with your game under your own agreement with Valve.
 
@@ -610,7 +650,8 @@ against that package works here unchanged.
 On the handle itself: `initialize()`, `run_callbacks()`, `shutdown()`,
 `loaded()`, `relaunch(app_id)`, `unload()` and `app_id`. Plus
 `restart_app_if_necessary(app_id)` at module level, which `relaunch`
-is SteamworksPy's name for.
+is SteamworksPy's name for, and `override_library`, `library_names`
+and `python_bits` for choosing the binary.
 
 `RemoteStorage` is this wrapper's own addition. SteamworksPy has no
 such interface, so nothing written against that package can collide

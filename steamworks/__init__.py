@@ -38,6 +38,9 @@ from pysteambridge import (
     SteamNotLoadedException,
     SteamNotRunningException,
     UnsupportedPlatformException,
+    library_names,
+    override_library,
+    python_bits,
     restart_app_if_necessary,
 )
 
@@ -61,6 +64,9 @@ __all__ = [
     "SteamConnectionException",
     "SteamNotLoadedException",
     "SteamNotRunningException",
+    "library_names",
+    "override_library",
+    "python_bits",
     "restart_app_if_necessary",
     "UnsupportedPlatformException",
 ]

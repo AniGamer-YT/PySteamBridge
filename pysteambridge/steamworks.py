@@ -73,6 +73,7 @@ present.
 import ctypes
 import enum
 import os
+import struct
 import sys
 
 # --- Interface versions ----------------------------------------------------
@@ -220,6 +221,55 @@ class EPersonaState(enum.IntEnum):
     INVISIBLE      = 7
 
 
+# --- Choosing the binary ---------------------------------------------------
+# Set by override_library(). None means "work it out from the platform".
+_override_path = None
+_override_bits = None
+
+
+def python_bits():
+    """64 or 32: the width of this Python interpreter, which is what
+    decides the binary. A 32-bit Python on 64-bit Windows can only load
+    the 32-bit steam_api.dll, whatever the OS underneath is."""
+    return struct.calcsize("P") * 8
+
+
+def override_library(path=None, bits=None):
+    """Override how the Steamworks binary is chosen. Call it before
+    STEAMWORKS() or restart_app_if_necessary(); with no arguments it
+    puts the automatic choice back.
+
+    `path` is used instead of the search. A path with a directory in
+    it is loaded as given and nothing else is tried; a bare file name
+    such as "steam_api.dll" replaces the platform's own name and is
+    looked for in the usual places.
+
+    `bits` (32 or 64) replaces the detected interpreter width when the
+    file name is picked. It only changes the choice on Windows, the
+    one platform whose two builds have different names."""
+    global _override_path, _override_bits
+    if bits is not None and int(bits) not in (32, 64):
+        raise ValueError("bits must be 32 or 64, not %r" % (bits,))
+    _override_path = os.fspath(path) if path is not None else None
+    _override_bits = int(bits) if bits is not None else None
+
+
+def library_names(bits=None):
+    """The binary file names this platform loads, best first.
+
+    Windows: steam_api64.dll for a 64-bit Python, steam_api.dll for a
+    32-bit one. Linux ships one name for both widths (Valve keeps them
+    apart in linux64/ and linux32/), and macOS ships one universal
+    dylib."""
+    if bits is None:
+        bits = _override_bits or python_bits()
+    if sys.platform == "win32":
+        return ("steam_api64.dll",) if bits == 64 else ("steam_api.dll",)
+    if sys.platform == "darwin":
+        return ("libsteam_api.dylib",)
+    return ("libsteam_api.so",)
+
+
 def _load_library():
     """Locate + load the Steamworks redistributable binary. Looks first
     in this package's directory (where the binary ships), then falls
@@ -234,14 +284,24 @@ def _load_library():
 
     Both package names are searched under every root. A bundler is
     told one folder to drop the binary into, and which of the two it
-    was told is not knowable from here."""
-    _here = os.path.dirname(os.path.abspath(__file__))
-    if sys.platform == "win32":
-        _names = ("steam_api64.dll", "steam_api.dll")
-    elif sys.platform == "darwin":
-        _names = ("libsteam_api.dylib",)
+    was told is not knowable from here.
+
+    A file that is found but will not load (the wrong width for this
+    Python, a damaged copy) does not end the search: the reason is
+    kept, the next candidate is tried, and the final error names it."""
+    _failed = []
+    if _override_path is not None and os.path.dirname(_override_path):
+        try:
+            return ctypes.CDLL(_override_path)
+        except OSError as _e:
+            raise MissingSteamworksLibraryException(
+                "Steamworks binary set by override_library() did not "
+                "load: %s (%s)" % (_override_path, _e))
+    if _override_path is not None:
+        _names = (_override_path,)
     else:
-        _names = ("libsteam_api.so",)
+        _names = library_names()
+    _here = os.path.dirname(os.path.abspath(__file__))
     _pkgs = ("pysteambridge", "steamworks")
     _roots = [os.path.dirname(_here), os.getcwd(),
               os.path.dirname(os.path.abspath(sys.executable))]
@@ -259,13 +319,17 @@ def _load_library():
             _p = os.path.join(_d, _n)
             _tried.append(_p)
             if os.path.isfile(_p):
-                return ctypes.CDLL(_p)
-    raise MissingSteamworksLibraryException(
-        "Steamworks binary not found. Looked for "
-        + ", ".join(_names)
-        + " in: "
-        + " | ".join(_tried)
-    )
+                try:
+                    return ctypes.CDLL(_p)
+                except OSError as _e:
+                    _failed.append("%s (%s)" % (_p, _e))
+    _msg = ("Steamworks binary not found. Looked for "
+            + ", ".join(_names)
+            + " (%d-bit Python) in: " % (_override_bits or python_bits())
+            + " | ".join(_tried))
+    if _failed:
+        _msg += ". Found but could not load: " + " | ".join(_failed)
+    raise MissingSteamworksLibraryException(_msg)
 
 
 def _resolve(dll, names):
