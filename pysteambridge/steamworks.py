@@ -19,7 +19,7 @@ and argument order one for one:
     api.Friends       ISteamFriends      names, friends, the overlay
     api.Apps          ISteamApps         ownership, DLC, install paths
     api.Utils         ISteamUtils        overlay state, locale, clock,
-                                         Steam Deck, image handles
+                                         Valve hardware, image handles
     api.Music         ISteamMusic        the Steam music player
     api.Screenshots   ISteamScreenshots  the screenshot key
     api.RemoteStorage ISteamRemoteStorage  Steam Cloud file I/O
@@ -207,6 +207,16 @@ class EFloatingGamepadTextInputMode(enum.IntEnum):
     NUMERIC        = 3
 
 
+class ESteamHardwareType(enum.IntEnum):
+    """What Utils.IsRunningOnSteamHardware returns: which of Valve's
+    own devices this is, or NONE on anything else. Not in SteamworksPy,
+    which has no hardware call."""
+    NONE          = 0
+    STEAM_DECK    = 1
+    STEAM_MACHINE = 2
+    STEAM_FRAME   = 3
+
+
 class EPersonaState(enum.IntEnum):
     """What Friends.GetPlayerState and GetFriendPersonaState return.
     Not in SteamworksPy's enums, which returns the raw int; the names
@@ -391,6 +401,12 @@ class _Interface:
                 continue
             _fn.argtypes = [ctypes.c_void_p] + list(_args)
             _fn.restype = _ret
+
+    def _has(self, name):
+        #Whether the loaded binary exports this function, for calls
+        #Valve has renamed or replaced between SDK versions.
+        return (self._iface is not None
+                and getattr(self._dll, self._PREFIX + name, None) is not None)
 
     def _call(self, name, *args, default=None):
         if self._iface is None:
@@ -1047,6 +1063,9 @@ class _Utils(_Interface):
         ("ShowGamepadTextInput",          [_INT, _INT, _CHARP, _U32, _CHARP],
                                           _BOOL),
         ("StartVRDashboard",              [], None),
+        # Two ways to ask about Valve hardware. SDK 1.65 removed the
+        # bool one and added the enum one; a DLL has one or the other.
+        ("IsRunningOnSteamHardware",      [], _INT),
         ("IsSteamRunningOnSteamDeck",     [], _BOOL),
         ("GetImageSize",                  [_INT, ctypes.POINTER(_U32),
                                            ctypes.POINTER(_U32)], _BOOL),
@@ -1155,12 +1174,41 @@ class _Utils(_Interface):
         #closed itself.
         return self._bool("DismissFloatingGamepadTextInput")
 
-    def IsSteamRunningOnSteamDeck(self):
-        #True in Steam's Deck session. It reports the session rather
-        #than the hardware, so a Deck booted to a desktop reads False,
-        #and a PC in Deck's own UI reads True. That is the right test
-        #for defaulting to gamepad controls and Deck-sized text.
-        return self._bool("IsSteamRunningOnSteamDeck")
+    def IsRunningOnSteamHardware(self):
+        #Which Valve device this is: an ESteamHardwareType, NONE on
+        #anything else. Valve means it for analytics and support rather
+        #than for deciding how the game behaves.
+        #
+        #SDK 1.65 added this call. On an older binary that does not
+        #export it, the older Deck-only call answers instead, so a Deck
+        #still reads as STEAM_DECK; Steam Machine and Steam Frame did
+        #not exist yet then.
+        if self._has("IsRunningOnSteamHardware"):
+            _v = self._int("IsRunningOnSteamHardware")
+            try:
+                return ESteamHardwareType(_v)
+            except ValueError:
+                return _v      # a device newer than this module knows
+        if self._bool("IsSteamRunningOnSteamDeck"):
+            return ESteamHardwareType.STEAM_DECK
+        return ESteamHardwareType.NONE
+
+    def IsRunningOnSteamDeck(self):
+        #True on a Steam Deck. Works on every SDK: SDK 1.65 removed
+        #Valve's own IsSteamRunningOnSteamDeck, which left this
+        #returning False forever on a current binary, so it now asks
+        #IsRunningOnSteamHardware and only falls back to the old call on
+        #a binary from before that.
+        #
+        #On a current binary this reports the device, not the session,
+        #so a Deck booted to its desktop also reads True. For choosing
+        #gamepad controls and larger text, IsSteamInBigPictureMode is
+        #the call Valve points to.
+        return self.IsRunningOnSteamHardware() == ESteamHardwareType.STEAM_DECK
+
+    # The name this method had before SDK 1.65 removed Valve's function
+    # of the same name. Kept so existing callers keep working.
+    IsSteamRunningOnSteamDeck = IsRunningOnSteamDeck
 
     def GetImageSize(self, image_handle):
         #(width, height) of one of Steam's image handles, or (0, 0)

@@ -23,8 +23,8 @@ print(api.Friends.GetPlayerName(), api.Utils.GetIPCountry())
 ```
 
 Eight interfaces are wired: `UserStats`, `Users`, `Friends`, `Apps`,
-`Utils`, `Music`, `Screenshots` and `RemoteStorage`. 119 methods over
-118 flat-API functions, all listed further down.
+`Utils`, `Music`, `Screenshots` and `RemoteStorage`. 120 methods over
+119 flat-API functions, all listed further down.
 
 ## Why this exists
 
@@ -577,14 +577,42 @@ steam.Utils.IsOverlayEnabled()
 steam.Utils.OverlayNeedsPresent()    # the overlay drew: flip this frame
 steam.Utils.GetCurrentBatteryPower() # percent left, or 255 on mains
 steam.Utils.IsSteamInBigPictureMode()
-steam.Utils.IsSteamRunningOnSteamDeck()
+steam.Utils.IsRunningOnSteamDeck()
+steam.Utils.IsRunningOnSteamHardware()
 ```
 
-`IsSteamRunningOnSteamDeck()` reports the session rather than the
-hardware: a Deck booted to its desktop reads `False`, and a PC running
-Deck's own UI reads `True`. That is the right test for defaulting to
-gamepad controls and larger text, which is what Deck verification
-looks at.
+### Is this a Steam Deck?
+
+`IsRunningOnSteamDeck()` gives you a plain `True` or `False`, and it
+works whichever SDK your binary came from.
+
+That needed a bit of care. Valve removed its own Deck check in SDK
+1.65 and replaced it with `IsRunningOnSteamHardware()`, which tells you
+which of its devices you're on. Older versions of this wrapper kept
+calling the removed function, so with a current binary they quietly
+said `False` on every Deck. Now it asks the new call first, and only
+falls back to the old one on a binary from before 1.65.
+
+If you want to know more than "Deck or not", ask for the device
+directly:
+
+```python
+from pysteambridge import ESteamHardwareType
+
+hw = steam.Utils.IsRunningOnSteamHardware()
+if hw == ESteamHardwareType.STEAM_DECK:
+    ...
+# NONE, STEAM_DECK, STEAM_MACHINE or STEAM_FRAME
+```
+
+Both of these tell you about the device, not what Steam is showing, so
+a Deck booted to its desktop still counts as a Deck. If what you really
+want to know is "should I switch to controller-friendly menus and
+bigger text?", `IsSteamInBigPictureMode()` is the better question, and
+it's the one Valve points to for that.
+
+Upgrading from an older version? `IsSteamRunningOnSteamDeck()` still
+works. It's just the old name for `IsRunningOnSteamDeck()`.
 
 `GetServerRealTime()` is the one to trust for anything a player could
 cheat by moving their system clock: daily rewards, timed events, run
@@ -652,7 +680,7 @@ nothing.
 
 ## What is actually wired up
 
-119 methods over 118 flat-API functions, across eight interfaces.
+120 methods over 119 flat-API functions, across eight interfaces.
 Names and argument order follow SteamworksPy, so a call site written
 against that package works here unchanged.
 
@@ -662,7 +690,7 @@ against that package works here unchanged.
 | `Users` | `GetSteamID`, `LoggedOn`, `GetPlayerSteamLevel`, `GetGameBadgeLevel`, `GetAuthSessionTicket` |
 | `Friends` | `GetPlayerName`, `GetPlayerState`, `GetFriendCount`, `GetFriendByIndex`, `GetFriendPersonaName`, `GetFriendPersonaState`, `SetGameInfo`, `ClearGameInfo`, `RequestFriendRichPresence`, `GetFriendRichPresence`, `GetFriendRichPresenceKeyCount`, `GetFriendRichPresenceKeyByIndex`, `GetSmallFriendAvatar`, `GetMediumFriendAvatar`, `GetLargeFriendAvatar`, `InviteFriend`, `SetPlayedWith`, `ActivateGameOverlay`, `ActivateGameOverlayToUser`, `ActivateGameOverlayToWebPage`, `ActivateGameOverlayToStore`, `ActivateGameOverlayInviteDialog` |
 | `Apps` | `IsSubscribed`, `BIsSubscribed`, `IsSubscribedApp`, `BIsSubscribedApp`, `IsSubscribedFromFreeWeekend`, `IsLowViolence`, `IsCybercafe`, `IsVACBanned`, `GetCurrentGameLanguage`, `GetAvailableGameLanguages`, `GetDLCCount`, `IsDLCInstalled`, `InstallDLC`, `UninstallDLC`, `GetAppInstallDir`, `IsAppInstalled`, `GetAppOwner`, `GetAppBuildId`, `GetEarliestPurchaseUnixTime`, `GetLaunchQueryParam`, `MarkContentCorrupt`, `GetFileDetails` |
-| `Utils` | `GetAppID`, `GetIPCountry`, `GetSteamUILanguage`, `GetServerRealTime`, `GetSecondsSinceAppActive`, `GetSecondsSinceComputerActive`, `GetCurrentBatteryPower`, `GetIPCCallCount`, `IsOverlayEnabled`, `OverlayNeedsPresent`, `IsSteamInBigPictureMode`, `IsSteamRunningOnSteamDeck`, `GetImageSize`, `GetImageRGBA`, `SetOverlayNotificationPosition`, `SetOverlayNotificationInset`, `ShowGamepadTextInput`, `ShowFloatingGamepadTextInput`, `DismissFloatingGamepadTextInput`, `IsVRHeadsetStreamingEnabled`, `SetVRHeadsetStreamingEnabled`, `StartVRDashboard` |
+| `Utils` | `GetAppID`, `GetIPCountry`, `GetSteamUILanguage`, `GetServerRealTime`, `GetSecondsSinceAppActive`, `GetSecondsSinceComputerActive`, `GetCurrentBatteryPower`, `GetIPCCallCount`, `IsOverlayEnabled`, `OverlayNeedsPresent`, `IsSteamInBigPictureMode`, `IsRunningOnSteamDeck`, `IsRunningOnSteamHardware`, `GetImageSize`, `GetImageRGBA`, `SetOverlayNotificationPosition`, `SetOverlayNotificationInset`, `ShowGamepadTextInput`, `ShowFloatingGamepadTextInput`, `DismissFloatingGamepadTextInput`, `IsVRHeadsetStreamingEnabled`, `SetVRHeadsetStreamingEnabled`, `StartVRDashboard` |
 | `Music` | `MusicIsEnabled`, `MusicIsPlaying`, `MusicGetVolume`, `MusicSetVolume`, `MusicPlay`, `MusicPause`, `MusicPlayNext`, `MusicPlayPrev` |
 | `Screenshots` | `TriggerScreenshot`, `AddScreenshotToLibrary`, `SetLocation`, `HookScreenshots`, `IsScreenshotsHooked` |
 | `RemoteStorage` | `FileWrite`, `FileRead`, `FileWriteAsync`, `FileReadAsync`, `FileExists`, `FileDelete`, `GetFileSize`, `GetFileTimestamp`, `GetFileCount`, `GetFileNameAndSize`, `GetQuota`, `IsCloudEnabledForApp`, `IsCloudEnabledForAccount` |
@@ -685,8 +713,8 @@ Every other string getter returns `str`, the way SteamworksPy does.
 ### Enums and exceptions
 
 `FriendFlags`, `ENotificationPosition`, `EGamepadTextInputMode`,
-`EGamepadTextInputLineMode`, `EFloatingGamepadTextInputMode` and
-`EPersonaState` are importable from either package name, and from
+`EGamepadTextInputLineMode`, `EFloatingGamepadTextInputMode`,
+`EPersonaState` and `ESteamHardwareType` are importable from either package name, and from
 `steamworks.enums` as well. They are
 `IntEnum`, not `Enum`, so a member works both as an enum and as the
 bare int the SDK wants: passing an int keeps working.
