@@ -1,4 +1,4 @@
-<img src="pysteambridge.png" alt="pySteamBridge" width="256">
+<img src="pysteambridge_highres.png" alt="pySteamBridge" width="256">
 
 # pySteamBridge
 
@@ -122,24 +122,30 @@ C:\yourgame\pysteambridge\steam_api64.dll | ...
 That exception is also an `OSError`, which is what this used to raise,
 so either `except` clause catches it.
 
-Keep the file name exactly as Valve ships it. Do not rename.
+Keep the file name exactly as Valve ships it, and don't rename it.
 
-### 32-bit or 64-bit is picked for you
+Ship the binary with your game under your own agreement with Valve.
 
-What decides the file is the width of the Python running your game,
-not of the OS: a 32-bit Python on 64-bit Windows can only load the
-32-bit binary.
+### You don't have to pick 32-bit or 64-bit
+
+pySteamBridge works that out for you. The thing that matters is the
+Python your game runs on, not Windows itself. Plenty of people have
+64-bit Windows with a 32-bit Python installed, and that Python can
+only load the 32-bit DLL. So that's the one it goes looking for.
 
 | Platform | 64-bit Python | 32-bit Python |
 |---|---|---|
 | Windows | `steam_api64.dll` | `steam_api.dll` |
 | Linux | `libsteam_api.so` (from `linux64/`) | `libsteam_api.so` (from `linux32/`) |
-| macOS | `libsteam_api.dylib` (universal) | n/a |
+| macOS | `libsteam_api.dylib` (one file covers both) | not a thing on modern macOS |
 
-A file that is found but will not load, such as a binary of the wrong
-width, does not stop the search. The next location is tried, and if
-nothing loads, the exception says which files were found and why each
-one failed.
+If it finds a file that won't load (say you dropped the 64-bit DLL in
+by mistake), it doesn't give up there. It moves on and keeps checking
+the other places. If nothing works in the end, the error tells you
+every file it found and why each one refused to load, so you're not
+left guessing.
+
+Curious what it's going to pick? Ask it:
 
 ```python
 from pysteambridge import python_bits, library_names
@@ -148,25 +154,39 @@ python_bits()      # 64
 library_names()    # ('steam_api64.dll',)
 ```
 
-### Overriding the choice
+### Picking the file yourself
 
-`override_library()` takes over, and has to be called before
-`STEAMWORKS()` or `restart_app_if_necessary()`:
+Sometimes you know better. Maybe the SDK lives somewhere odd on your
+machine, or you want to test the 32-bit build. That's what
+`override_library()` is for. Call it before you create `STEAMWORKS()`
+or call `restart_app_if_necessary()`, since that's when the file gets
+loaded:
 
 ```python
 from pysteambridge import override_library
 
-override_library(r"C:\sdk\redistributable_bin\win64\steam_api64.dll")  # exactly this file
-override_library("steam_api.dll")     # this name, in the usual places
-override_library(bits=32)             # pick as if Python were 32-bit
-override_library()                    # back to automatic
+# Load this exact file, and nothing else.
+override_library(r"C:\sdk\redistributable_bin\win64\steam_api64.dll")
+
+# Look for a different file name, in all the usual places.
+override_library("steam_api.dll")
+
+# Choose as if this Python were 32-bit.
+override_library(bits=32)
+
+# Changed your mind? This puts everything back to automatic.
+override_library()
 ```
 
-A path with a folder in it is loaded as given and nothing else is
-tried. A bare file name replaces the platform's own name and is
-searched for in the locations above.
+The difference between the first two is whether there's a folder in
+the path. Give it a full path and it loads that file and nothing else,
+so a typo shows up straight away instead of quietly falling back to
+some other copy. Give it just a file name and it swaps the name but
+still searches everywhere listed above.
 
-Ship the binary with your game under your own agreement with Valve.
+`bits` only takes 32 or 64, and in practice it only changes anything
+on Windows, since that's the one platform where the two builds have
+different names.
 
 ## 3. Tell Steam who you are
 
@@ -774,6 +794,7 @@ line in `sdk/public/steam/isteam*.h`.
 | Symptom | Cause |
 |---|---|
 | `MissingSteamworksLibraryException: Steamworks binary not found` | Step 2. The message lists every path searched. |
+| `... Found but could not load: ...` | A binary was there but didn't fit this Python, usually the 64-bit DLL under a 32-bit Python or the other way round. Grab the right one from the table in step 2, or point `override_library()` at it. |
 | `SteamNotRunningException` | Steam client not running, account does not own the App ID, or `steam_appid.txt` is missing or wrong. |
 | Achievement never appears | `StoreStats()` not called, or the API name does not match the partner site. |
 | `GetAchievement` returns `None` forever | `run_callbacks()` never runs, so the stats round-trip never lands. |
