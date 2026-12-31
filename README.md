@@ -23,8 +23,9 @@ print(api.Friends.GetPlayerName(), api.Utils.GetIPCountry())
 ```
 
 Eight interfaces are wired: `UserStats`, `Users`, `Friends`, `Apps`,
-`Utils`, `Music`, `Screenshots` and `RemoteStorage`. 120 methods over
-119 flat-API functions, all listed further down.
+`Utils`, `Music`, `Screenshots` and `RemoteStorage`, leaderboards
+included. 135 methods over 137 flat-API functions, all listed further
+down, plus Steam's callbacks delivered straight to Python functions.
 
 ## Why this exists
 
@@ -235,6 +236,12 @@ while running:
         steam.run_callbacks()
 ```
 
+It is also where every callback you asked for runs: the handlers you
+gave to `steam.on(...)` and the `callback=` of any request whose
+answer has come in. They run inside this call, on this thread, so a
+callback can touch your game state without locks. More on that in
+[Hearing back from Steam](#hearing-back-from-steam).
+
 ## 6. Pop an achievement
 
 Achievement API names come from the Steamworks partner site, under
@@ -334,19 +341,22 @@ rs.FileDelete("old_save.json")
 ```
 
 `FileWriteAsync` and `FileReadAsync` hand the work to Steam without
-blocking, and return the request's ticket rather than a result:
+blocking. They return the request's ticket (`0` means refused) and
+report back through a callback:
 
 ```python
-ticket = rs.FileWriteAsync("screenshot.png", blob)   # 0 means refused
+rs.FileWriteAsync("screenshot.png", blob,
+                  callback=lambda r: print("saved" if r.eResult == 1 else "failed"))
+
+def loaded(result):
+    if result.eResult == 1:
+        replay = result.data        # the bytes, already collected
+
+rs.FileReadAsync("replay.bin", callback=loaded)
 ```
 
-A non-zero ticket means the request was accepted, not that it
-succeeded, because completion arrives as a call result this wrapper
-does not pump. `FileReadAsync` can only start a read for the same
-reason: the SDK hands the bytes over from inside that completion, so
-`FileRead` stays the one that returns data. Use the async pair for a
-large file whose stall would be felt, and the synchronous pair for
-anything you need the outcome of.
+Use the async pair for a large file whose stall would be felt, and
+the synchronous pair for a small one.
 
 ## 8. Let Steam relaunch you, then check they own it
 
@@ -459,8 +469,8 @@ steam.Friends.ClearGameInfo()
 
 Reading it back goes the other way. Presence for someone in this same
 app is already on the client; for a friend in a different game, ask
-first and read on a later frame, since the answer arrives through a
-callback this wrapper does not pump:
+first and read on a later frame, or wait for a
+`FriendRichPresenceUpdate` callback:
 
 ```python
 steam.Friends.RequestFriendRichPresence(friend_id)
@@ -523,12 +533,16 @@ a handle once and keep the result rather than asking per frame.
 ### Other players, and everyone at once
 
 Reading another player's achievements means pulling their stats into
-the client's cache first. The fetch completes through a call result
-this wrapper does not pump, so poll the getters rather than waiting on
-a callback: they answer `None` until the data is there.
+the client's cache first. Pass a callback to hear when they have
+arrived, or poll the getters, which answer `None` until the data is
+there:
 
 ```python
-steam.UserStats.RequestUserStats(friend_id)
+def ready(result):
+    if result.eResult == 1:
+        print(steam.UserStats.GetUserAchievement(friend_id, b"FIRST_WIN"))
+
+steam.UserStats.RequestUserStats(friend_id, callback=ready)
 ...
 steam.UserStats.GetUserAchievement(friend_id, b"FIRST_WIN")  # True/False/None
 steam.UserStats.GetUserStatInt(friend_id, b"ENEMIES_KILLED") # int or None
@@ -542,14 +556,93 @@ work the same way. `0` asks for the totals alone; up to 60 days of
 daily history can come with them.
 
 ```python
-steam.UserStats.RequestGlobalStats(0)
+steam.UserStats.RequestGlobalStats(0, callback=lambda r: print("totals in"))
 ...
 steam.UserStats.GetGlobalStatInt(b"ENEMIES_KILLED")   # int or None
 ```
 
-`GetNumberOfCurrentPlayers()` is the one piece of this that cannot be
-polled: the count only ever arrives as a call result, so the call
-returns its ticket and nothing more until the dispatch loop exists.
+The number of people playing right now only ever arrives as a call
+result, so it needs the callback:
+
+```python
+steam.UserStats.GetNumberOfCurrentPlayers(
+    callback=lambda r: print(r.cPlayers if r.bSuccess else "unknown"))
+```
+
+And the share of all players holding each achievement:
+
+```python
+def percentages(result):
+    for name, percent, mine in steam.UserStats.GetAchievementPercentages():
+        print(name, "%.1f%%" % percent, "(you have it)" if mine else "")
+
+steam.UserStats.RequestGlobalAchievementPercentages(callback=percentages)
+```
+
+### Leaderboards
+
+Create the board on the partner site (Stats & Achievements >
+Leaderboards), then find it once at startup and keep the handle for
+the session:
+
+```python
+from pysteambridge import (ELeaderboardDataRequest,
+                           ELeaderboardUploadScoreMethod)
+
+board = None
+
+def found(result):
+    global board
+    if result.bLeaderboardFound:
+        board = result.hSteamLeaderboard
+
+steam.UserStats.FindLeaderboard("Fastest Run", callback=found)
+```
+
+Post a score. `KEEP_BEST` leaves a better existing score alone, and
+which way counts as better was set when the board was made (ascending
+for times, descending for points). Up to 64 extra ints can ride along
+with the score, for a replay seed or split times:
+
+```python
+def posted(result):
+    if result.bSuccess and result.bScoreChanged:
+        print("new rank", result.nGlobalRankNew,
+              "was", result.nGlobalRankPrevious or "unranked")
+
+steam.UserStats.UploadLeaderboardScore(
+    board, ELeaderboardUploadScoreMethod.KEEP_BEST, time_ms,
+    details=[seed], callback=posted)
+```
+
+Read rows back. The result arrives with the rows already read out as
+`entries`, so there is no second call to make:
+
+```python
+def show(result):
+    for row in result.entries:
+        name = steam.Friends.GetFriendPersonaName(row["steam_id"])
+        print(row["rank"], name, row["score"], row["details"])
+
+# The top ten
+steam.UserStats.DownloadLeaderboardEntries(
+    board, ELeaderboardDataRequest.GLOBAL, 1, 10, callback=show)
+
+# Four above the player to five below, with one detail int per row
+steam.UserStats.DownloadLeaderboardEntries(
+    board, ELeaderboardDataRequest.GLOBAL_AROUND_USER, -4, 5,
+    callback=show, max_details=1)
+
+# Just friends (start and end are ignored)
+steam.UserStats.DownloadLeaderboardEntries(
+    board, ELeaderboardDataRequest.FRIENDS, 0, 0, callback=show)
+```
+
+`DownloadLeaderboardEntriesForUsers(board, [id, ...])` fetches
+particular players whatever their rank, and `AttachLeaderboardUGC`
+hangs a shared file off the player's entry. `FindOrCreateLeaderboard`
+makes a board from code, which a shipped game normally leaves to the
+partner site.
 
 ### Ownership, DLC and install paths
 
@@ -644,11 +737,24 @@ steam.Utils.ShowFloatingGamepadTextInput(
 steam.Utils.DismissFloatingGamepadTextInput()
 ```
 
-The floating one is the usable half of this pair today: what the
-player types arrives as ordinary key input, so your existing text
-field handles it. Big Picture's `ShowGamepadTextInput` returns its
-text through a callback this wrapper does not pump, which makes it
-useful only once the dispatch loop exists.
+What the player types into the floating one arrives as ordinary key
+input, so your existing text field handles it; a
+`FloatingGamepadTextInputDismissed` callback says when it closed. Big
+Picture's keyboard hands its text back when it closes, as `text` on
+the callback:
+
+```python
+from pysteambridge import EGamepadTextInputMode, EGamepadTextInputLineMode
+
+@steam.on("GamepadTextInputDismissed")
+def typed(result):
+    if result.bSubmitted:
+        player_name = result.text
+
+steam.Utils.ShowGamepadTextInput(
+    EGamepadTextInputMode.NORMAL, EGamepadTextInputLineMode.SINGLE_LINE,
+    "Your name", 24, player_name)
+```
 
 ### Steam's music player
 
@@ -674,29 +780,124 @@ steam.Screenshots.SetLocation(handle, "Frozen Frontier")
 
 `HookScreenshots(True)` takes the player's screenshot key over, so
 Steam stops writing its own capture and asks your game to write one
-instead. That request arrives as a callback, which this wrapper does
-not pump yet, so leave the hook off until it does or the key does
-nothing.
+instead. Register for the request before hooking, or the key does
+nothing:
+
+```python
+@steam.on("ScreenshotRequested")
+def shot(result):
+    pygame.image.save(screen, "shot.png")
+    handle = steam.Screenshots.AddScreenshotToLibrary(
+        os.path.abspath("shot.png"), None, *screen.get_size())
+    steam.Screenshots.SetLocation(handle, current_level_name)
+
+steam.Screenshots.HookScreenshots(True)
+```
+
+## Hearing back from Steam
+
+A lot of Steamworks answers later rather than at once: a leaderboard
+lookup goes to Valve's servers, the overlay opens whenever the player
+presses Shift+Tab. Steam reports those through callbacks.
+`initialize()` switches Steam to manual dispatch, and each
+`run_callbacks()` reads what has arrived and hands it to Python.
+
+There are two kinds, and two ways to listen.
+
+**Answers to one request.** Every asynchronous method takes a
+`callback=`, called once with that request's answer. The method
+itself returns the request's ticket, where `0` means it never went
+out:
+
+```python
+ticket = steam.UserStats.FindLeaderboard("Fastest Run", callback=found)
+...
+steam.cancel_call(ticket)     # menu closed first: don't call `found` after all
+```
+
+**Things that just happen.** The overlay opening, a friend's presence
+changing, Steam shutting down. Register with `on()`, by the SDK
+struct's name (the `_t` is optional) or by its numeric id:
+
+```python
+@steam.on("GameOverlayActivated")
+def overlay(result):
+    game.paused = bool(result.bActive)
+
+steam.on("SteamShutdown", lambda result: game.save_and_quit())
+steam.off("GameOverlayActivated", overlay)
+```
+
+`on()` works before `initialize()` too; handlers registered early
+start receiving once Steam is up. Call results reach `on()` handlers
+as well, after the request's own `callback=`, so
+`steam.on("LeaderboardScoreUploaded", log)` sees every upload.
+
+**What a result looks like.** A `CallbackResult` whose attributes are
+the SDK struct's fields with the `m_` taken off, so Valve's
+documentation reads straight across:
+`LeaderboardFindResult_t::m_bLeaderboardFound` is
+`result.bLeaderboardFound`. Character arrays come back as `str`, byte
+arrays as `bytes`. Every result also has `callback_id`, `name`, and
+`failed`, which is `True` when Steam could not deliver a call result
+(its fields are then zero). A few calls attach extra fields, named in
+their docstrings: `entries` on a leaderboard download, `data` on an
+async cloud read, `text` when Big Picture's keyboard closes.
+
+These callbacks are decoded:
+
+| Area | Callbacks |
+|---|---|
+| Connection | `SteamServersConnected`, `SteamServersDisconnected`, `SteamShutdown` |
+| User | `GetAuthSessionTicketResponse` |
+| Friends | `PersonaStateChange`, `GameOverlayActivated`, `AvatarImageLoaded`, `FriendRichPresenceUpdate`, `GameRichPresenceJoinRequested` |
+| Utils | `GamepadTextInputDismissed`, `FloatingGamepadTextInputDismissed` |
+| Apps | `DlcInstalled`, `NewUrlLaunchParameters`, `FileDetailsResult` |
+| UserStats | `UserStatsReceived`, `UserStatsStored`, `UserAchievementStored`, `UserStatsUnloaded`, `UserAchievementIconFetched`, `GlobalAchievementPercentagesReady`, `GlobalStatsReceived`, `NumberOfCurrentPlayers`, `LeaderboardFindResult`, `LeaderboardScoresDownloaded`, `LeaderboardScoreUploaded`, `LeaderboardUGCSet` |
+| RemoteStorage | `RemoteStorageFileWriteAsyncComplete`, `RemoteStorageFileReadAsyncComplete`, `RemoteStorageLocalFileChange` |
+| Screenshots | `ScreenshotReady`, `ScreenshotRequested` |
+
+Any other callback still reaches a handler registered by its numeric
+id, with its raw payload as `result.data`.
+
+**When a handler breaks.** The exception is printed to stderr with
+its traceback and the pump carries on, so one bad handler cannot hold
+up every callback behind it.
+
+**The fine print.** Manual dispatch lasts for the life of the
+process, and `SteamAPI_RunCallbacks` must not be mixed with it. If
+something else in your process relies on `SteamAPI_RunCallbacks`
+(another native library using the Steam API), pass
+`initialize(manual_dispatch=False)`: the wrapper then pumps the old
+way and callbacks never reach Python. A binary older than SDK 1.48
+has no manual dispatch and falls back the same way.
+`steam.dispatch_mode()` says which you got: `"manual"`,
+`"run_callbacks"`, or `"none"` before init.
 
 ## What is actually wired up
 
-120 methods over 119 flat-API functions, across eight interfaces.
+135 methods over 137 flat-API functions, across eight interfaces.
 Names and argument order follow SteamworksPy, so a call site written
 against that package works here unchanged.
 
 | Interface | Methods |
 |---|---|
-| `UserStats` | `RequestCurrentStats`, `SetAchievement`, `ClearAchievement`, `StoreStats`, `GetNumAchievements`, `GetAchievement`, `GetAchievementName`, `GetAchievementDisplayAttribute`, `GetAchievementIcon`, `IndicateAchievementProgress`, `GetStatInt`, `GetStatFloat`, `SetStat`, `ResetAllStats`, `RequestUserStats`, `GetUserAchievement`, `GetUserStatInt`, `GetUserStatFloat`, `RequestGlobalStats`, `GetGlobalStatInt`, `GetGlobalStatFloat`, `GetNumberOfCurrentPlayers` |
+| `UserStats` | `RequestCurrentStats`, `SetAchievement`, `ClearAchievement`, `StoreStats`, `GetNumAchievements`, `GetAchievement`, `GetAchievementName`, `GetAchievementDisplayAttribute`, `GetAchievementIcon`, `IndicateAchievementProgress`, `GetStatInt`, `GetStatFloat`, `SetStat`, `ResetAllStats`, `RequestUserStats`, `GetUserAchievement`, `GetUserStatInt`, `GetUserStatFloat`, `RequestGlobalStats`, `GetGlobalStatInt`, `GetGlobalStatFloat`, `GetNumberOfCurrentPlayers`, `RequestGlobalAchievementPercentages`, `GetAchievementAchievedPercent`, `GetAchievementPercentages` |
+| `UserStats` leaderboards | `FindLeaderboard`, `FindOrCreateLeaderboard`, `GetLeaderboardName`, `GetLeaderboardEntryCount`, `GetLeaderboardSortMethod`, `GetLeaderboardDisplayType`, `UploadLeaderboardScore`, `DownloadLeaderboardEntries`, `DownloadLeaderboardEntriesForUsers`, `GetDownloadedLeaderboardEntry`, `AttachLeaderboardUGC` |
 | `Users` | `GetSteamID`, `LoggedOn`, `GetPlayerSteamLevel`, `GetGameBadgeLevel`, `GetAuthSessionTicket` |
 | `Friends` | `GetPlayerName`, `GetPlayerState`, `GetFriendCount`, `GetFriendByIndex`, `GetFriendPersonaName`, `GetFriendPersonaState`, `SetGameInfo`, `ClearGameInfo`, `RequestFriendRichPresence`, `GetFriendRichPresence`, `GetFriendRichPresenceKeyCount`, `GetFriendRichPresenceKeyByIndex`, `GetSmallFriendAvatar`, `GetMediumFriendAvatar`, `GetLargeFriendAvatar`, `InviteFriend`, `SetPlayedWith`, `ActivateGameOverlay`, `ActivateGameOverlayToUser`, `ActivateGameOverlayToWebPage`, `ActivateGameOverlayToStore`, `ActivateGameOverlayInviteDialog` |
 | `Apps` | `IsSubscribed`, `BIsSubscribed`, `IsSubscribedApp`, `BIsSubscribedApp`, `IsSubscribedFromFreeWeekend`, `IsLowViolence`, `IsCybercafe`, `IsVACBanned`, `GetCurrentGameLanguage`, `GetAvailableGameLanguages`, `GetDLCCount`, `IsDLCInstalled`, `InstallDLC`, `UninstallDLC`, `GetAppInstallDir`, `IsAppInstalled`, `GetAppOwner`, `GetAppBuildId`, `GetEarliestPurchaseUnixTime`, `GetLaunchQueryParam`, `MarkContentCorrupt`, `GetFileDetails` |
-| `Utils` | `GetAppID`, `GetIPCountry`, `GetSteamUILanguage`, `GetServerRealTime`, `GetSecondsSinceAppActive`, `GetSecondsSinceComputerActive`, `GetCurrentBatteryPower`, `GetIPCCallCount`, `IsOverlayEnabled`, `OverlayNeedsPresent`, `IsSteamInBigPictureMode`, `IsRunningOnSteamDeck`, `IsRunningOnSteamHardware`, `GetImageSize`, `GetImageRGBA`, `SetOverlayNotificationPosition`, `SetOverlayNotificationInset`, `ShowGamepadTextInput`, `ShowFloatingGamepadTextInput`, `DismissFloatingGamepadTextInput`, `IsVRHeadsetStreamingEnabled`, `SetVRHeadsetStreamingEnabled`, `StartVRDashboard` |
+| `Utils` | `GetAppID`, `GetIPCountry`, `GetSteamUILanguage`, `GetServerRealTime`, `GetSecondsSinceAppActive`, `GetSecondsSinceComputerActive`, `GetCurrentBatteryPower`, `GetIPCCallCount`, `IsOverlayEnabled`, `OverlayNeedsPresent`, `IsSteamInBigPictureMode`, `IsRunningOnSteamDeck`, `IsRunningOnSteamHardware`, `GetImageSize`, `GetImageRGBA`, `SetOverlayNotificationPosition`, `SetOverlayNotificationInset`, `ShowGamepadTextInput`, `GetEnteredGamepadTextInput`, `ShowFloatingGamepadTextInput`, `DismissFloatingGamepadTextInput`, `IsVRHeadsetStreamingEnabled`, `SetVRHeadsetStreamingEnabled`, `StartVRDashboard` |
 | `Music` | `MusicIsEnabled`, `MusicIsPlaying`, `MusicGetVolume`, `MusicSetVolume`, `MusicPlay`, `MusicPause`, `MusicPlayNext`, `MusicPlayPrev` |
 | `Screenshots` | `TriggerScreenshot`, `AddScreenshotToLibrary`, `SetLocation`, `HookScreenshots`, `IsScreenshotsHooked` |
 | `RemoteStorage` | `FileWrite`, `FileRead`, `FileWriteAsync`, `FileReadAsync`, `FileExists`, `FileDelete`, `GetFileSize`, `GetFileTimestamp`, `GetFileCount`, `GetFileNameAndSize`, `GetQuota`, `IsCloudEnabledForApp`, `IsCloudEnabledForAccount` |
 
-On the handle itself: `initialize()`, `run_callbacks()`, `shutdown()`,
-`loaded()`, `relaunch(app_id)`, `unload()` and `app_id`. Plus
+On the handle itself: `initialize(manual_dispatch=True)`,
+`run_callbacks()`, `on(callback, fn)`, `off(callback, fn)`,
+`cancel_call(ticket)`, `pending_calls()`, `dispatch_mode()`,
+`shutdown()`, `loaded()`, `relaunch(app_id)`, `unload()` and `app_id`.
+At module level, `callback_id(name)` turns a callback's name into its
+id. Plus
 `restart_app_if_necessary(app_id)` at module level, which `relaunch`
 is SteamworksPy's name for, and `override_library`, `library_names`
 and `python_bits` for choosing the binary.
@@ -714,7 +915,9 @@ Every other string getter returns `str`, the way SteamworksPy does.
 
 `FriendFlags`, `ENotificationPosition`, `EGamepadTextInputMode`,
 `EGamepadTextInputLineMode`, `EFloatingGamepadTextInputMode`,
-`EPersonaState` and `ESteamHardwareType` are importable from either package name, and from
+`EPersonaState`, `ESteamHardwareType`, `ELeaderboardSortMethod`,
+`ELeaderboardDisplayType`, `ELeaderboardUploadScoreMethod` and
+`ELeaderboardDataRequest` are importable from either package name, and from
 `steamworks.enums` as well. They are
 `IntEnum`, not `Enum`, so a member works both as an enum and as the
 bare int the SDK wants: passing an int keeps working.
@@ -729,39 +932,19 @@ SteamworksPy compiles.
 
 ## What is not wired up, and why
 
-Matchmaking, Workshop, Input and MicroTxn are absent, along with
-leaderboards on `UserStats`. Every useful call on those returns its
-answer through Steam's callback and call-result dispatch rather than
-as a return value, which needs the manual-dispatch pump
-(`SteamAPI_ManualDispatch_*`) rather than a plain function call.
+Matchmaking, Workshop, Input and MicroTxn are still absent. They used
+to be blocked on the callback dispatch, which now exists, so each is a
+matter of binding its flat functions and adding its callback structs
+to `_CALLBACK_TABLE`.
 
-The same goes for a handful of calls that are here. They fire their
-request and return its ticket, where non-zero means the question went
-out, but their completion is not reported back:
+Two calls still answer only by polling, because Steam itself reports
+them that way:
 
-| Call | Where that leaves you |
+| Call | What to do |
 |---|---|
-| `Apps.InstallDLC` | poll `IsDLCInstalled` |
-| `Apps.GetFileDetails` | no result |
-| `Utils.ShowGamepadTextInput` | the typed text never arrives |
-| `Screenshots.HookScreenshots` | the request to write a shot never arrives |
-| `UserStats.RequestUserStats` | poll `GetUserAchievement` / `GetUserStat*` for `None` |
-| `UserStats.RequestGlobalStats` | poll `GetGlobalStat*` for `None` |
-| `UserStats.GetNumberOfCurrentPlayers` | no result |
-| `RemoteStorage.FileWriteAsync` | the write is accepted, success unknown |
-| `RemoteStorage.FileReadAsync` | the bytes never arrive; use `FileRead` |
-| `Friends.GetLargeFriendAvatar` | returns `-1` while loading; ask again later |
-| `Friends.RequestFriendRichPresence` | read the keys back on a later frame |
-
-Most of those are pollable, which is why they are here: a caller can
-ask again next frame and get a real answer. The four that are not
-(`GetFileDetails`, `ShowGamepadTextInput`, `HookScreenshots`,
-`GetNumberOfCurrentPlayers`) are the ones genuinely waiting on the
-dispatch loop.
-
-Wiring that dispatch loop is the one piece of work standing between
-this wrapper and those interfaces. It is the most useful pull request
-anyone could send.
+| `Apps.InstallDLC` | wait for `DlcInstalled`, or poll `IsDLCInstalled` |
+| `Friends.GetLargeFriendAvatar` | returns `-1` while loading; wait for `AvatarImageLoaded` or ask again later |
+| `Friends.RequestFriendRichPresence` | wait for `FriendRichPresenceUpdate`, or read the keys on a later frame |
 
 ## Adding an interface
 
@@ -792,6 +975,18 @@ and it is attached, logged at init, and no-opped when absent. The flat
 export names are in `sdk/public/steam/steam_api_flat.h`, and the one
 authority on what your redistributable actually exports is its own
 export table. Pull requests welcome.
+
+A call that answers later returns its ticket through `_async`, which
+also files the caller's `callback=` with the dispatcher:
+
+```python
+    def FindLeaderboard(self, name, callback=None):
+        return self._async("FindLeaderboard", _cstr(name), callback=callback)
+```
+
+Its result struct goes in `_CALLBACK_TABLE` as (SDK name, fields), with
+the id and field types from `steam_api.json`. Packing is handled for
+you: 8 on Windows and 4 elsewhere, as the SDK does it.
 
 ## Shipping it with PyInstaller
 

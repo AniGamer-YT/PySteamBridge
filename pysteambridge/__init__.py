@@ -15,17 +15,23 @@ unchanged under either import:
 
     from steamworks import STEAMWORKS     # same objects
 
-Eight interfaces are wired: SteamUserStats, SteamUser, SteamFriends,
-SteamApps, SteamUtils, SteamMusic, SteamScreenshots and
-SteamRemoteStorage. Interfaces whose answers come back through Steam's
-callback dispatch rather than a return value are not here; the module
-docstring in steamworks.py says which, and why.
+Eight interfaces are wired: SteamUserStats (leaderboards included),
+SteamUser, SteamFriends, SteamApps, SteamUtils, SteamMusic,
+SteamScreenshots and SteamRemoteStorage. Steam's callbacks reach
+Python through manual dispatch: STEAMWORKS.on() for broadcast ones,
+and a `callback=` argument on every asynchronous call. The module
+docstring in steamworks.py has the details.
 
 Anything callers import has to be re-exported HERE, not just defined
 in steamworks.py: the package shadows the module.
 """
 from .steamworks import (
     STEAMWORKS,
+    CallbackResult,
+    ELeaderboardDataRequest,
+    ELeaderboardDisplayType,
+    ELeaderboardSortMethod,
+    ELeaderboardUploadScoreMethod,
     EFloatingGamepadTextInputMode,
     EGamepadTextInputLineMode,
     EGamepadTextInputMode,
@@ -39,6 +45,7 @@ from .steamworks import (
     SteamNotLoadedException,
     SteamNotRunningException,
     UnsupportedPlatformException,
+    callback_id,
     library_names,
     override_library,
     python_bits,
@@ -47,6 +54,11 @@ from .steamworks import (
 
 __all__ = [
     "STEAMWORKS",
+    "CallbackResult",
+    "ELeaderboardDataRequest",
+    "ELeaderboardDisplayType",
+    "ELeaderboardSortMethod",
+    "ELeaderboardUploadScoreMethod",
     "EFloatingGamepadTextInputMode",
     "EGamepadTextInputLineMode",
     "EGamepadTextInputMode",
@@ -60,6 +72,7 @@ __all__ = [
     "SteamNotLoadedException",
     "SteamNotRunningException",
     "UnsupportedPlatformException",
+    "callback_id",
     "library_names",
     "override_library",
     "python_bits",

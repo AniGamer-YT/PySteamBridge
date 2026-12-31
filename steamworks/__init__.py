@@ -26,6 +26,11 @@ import sys
 from pysteambridge import steamworks as _impl
 from pysteambridge import (
     STEAMWORKS,
+    CallbackResult,
+    ELeaderboardDataRequest,
+    ELeaderboardDisplayType,
+    ELeaderboardSortMethod,
+    ELeaderboardUploadScoreMethod,
     EFloatingGamepadTextInputMode,
     EGamepadTextInputLineMode,
     EGamepadTextInputMode,
@@ -39,6 +44,7 @@ from pysteambridge import (
     SteamNotLoadedException,
     SteamNotRunningException,
     UnsupportedPlatformException,
+    callback_id,
     library_names,
     override_library,
     python_bits,
@@ -54,6 +60,11 @@ exceptions = _impl
 
 __all__ = [
     "STEAMWORKS",
+    "CallbackResult",
+    "ELeaderboardDataRequest",
+    "ELeaderboardDisplayType",
+    "ELeaderboardSortMethod",
+    "ELeaderboardUploadScoreMethod",
     "EFloatingGamepadTextInputMode",
     "EGamepadTextInputLineMode",
     "EGamepadTextInputMode",
@@ -66,6 +77,7 @@ __all__ = [
     "SteamConnectionException",
     "SteamNotLoadedException",
     "SteamNotRunningException",
+    "callback_id",
     "library_names",
     "override_library",
     "python_bits",
